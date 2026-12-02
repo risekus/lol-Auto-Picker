@@ -1,0 +1,41 @@
+# C / MSVC build output
+/build/
+*.exe
+*.dll
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.ipch
+*.tlog
+*.lib
+*.exp
+
+# Runtime logs
+*.log
+*.log.*
+
+# Optional personal config (use --config config.local.ini)
+/config.local.ini
+
+# LCU credentials and local secrets
+lockfile
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# IDE and operating system files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
