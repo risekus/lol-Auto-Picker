@@ -19,22 +19,26 @@
 #define JSMN_STATIC
 #define JSMN_STRICT
 #include "jsmn.h"
+#include "bench_ui.h"
 
 #define PATH_CAP 2048
 #define RECEIVE_CHUNK 65536
 #define SESSION_URI "/lol-champ-select/v1/session"
-#define MAX_ATTEMPTS 60
 #define MAX_CHAMPIONS 32
 
 typedef struct {
     int champion_ids[MAX_CHAMPIONS], champion_count;
+    int auto_mode;
     DWORD retry_ms, reconnect_ms;
     wchar_t lockfile[PATH_CAP], log_file[PATH_CAP];
 } Config;
 typedef struct { int port; char password[256]; } Credentials;
 typedef struct { char *data; size_t length, capacity; } Buffer;
 typedef struct { const char *text; jsmntok_t *tokens; size_t capacity; int count, parse_error; } Json;
-typedef struct { int active, candidate_rank, current, allowed; } Selection;
+typedef struct {
+    int active, candidate_rank, current, allowed, bench_enabled, bench_visible;
+    int bench_count, bench_ids[BENCH_UI_MAX_CHAMPIONS];
+} Selection;
 typedef struct {
     HINTERNET session, connection, request, socket, closing;
     HANDLE ready, closed;
@@ -46,9 +50,14 @@ typedef struct {
 typedef struct { HINTERNET session, connection; wchar_t auth[512]; } Rest;
 typedef struct {
     Selection selection;
-    int best_rank, attempts, last_status;
+    int best_rank, attempted_target, last_status;
+    unsigned attempts;
     ULONGLONG next_attempt, rate_limit_until;
 } PickState;
+typedef struct {
+    int auto_mode, manual_target, ui_started;
+    unsigned long generation;
+} Runtime;
 
 static HANDLE stop_event;
 static FILE *log_stream;
@@ -56,6 +65,7 @@ static ULONGLONG deadline;
 static wchar_t base_dir[PATH_CAP];
 static Json document;
 static Buffer response_body;
+static Runtime runtime;
 
 static int buffer_reserve(Buffer *buffer, size_t minimum) {
     size_t capacity;
@@ -193,6 +203,7 @@ static int load_config(const wchar_t *path, Config *config) {
     memset(config, 0, sizeof(*config));
     config->retry_ms = 200;
     config->reconnect_ms = 2000;
+    config->auto_mode = 1;
     wcscpy(config->lockfile, L"auto");
     wcscpy(config->log_file, L"auto_pick.log");
     if (!file) { fprintf(stderr, "Cannot open config file.\n"); return 0; }
@@ -215,6 +226,8 @@ static int load_config(const wchar_t *path, Config *config) {
         if (strcmp(key, "champion_ids") == 0 || strcmp(key, "champion_id") == 0) {
             ok = !found_id && parse_champions(value, strcmp(key, "champion_ids") == 0, config);
             found_id = ok;
+        } else if (strcmp(key, "auto_mode") == 0) {
+            ok = parse_integer(value, 0, 1, &config->auto_mode);
         } else if (strcmp(key, "retry_ms") == 0 || strcmp(key, "reconnect_ms") == 0) {
             int retry = strcmp(key, "retry_ms") == 0;
             ok = parse_integer(value, retry ? 100 : 500, 30000, &number);
@@ -315,22 +328,33 @@ static int parse_selection(const Json *json, int root, const Config *config, Sel
     if (bench >= 0 && json->tokens[bench].type == JSMN_ARRAY) {
         for (index = bench + 1; index < json->count && json->tokens[index].start < json->tokens[bench].end;
              index = json_skip(json, index)) {
-            int rank = champion_rank(config, json_integer(json, json_field(json, index, "championId"), 0));
-            if (rank < selection->candidate_rank) selection->candidate_rank = rank;
+            int id = json_integer(json, json_field(json, index, "championId"), 0);
+            int rank = champion_rank(config, id);
+            if (selection->bench_count >= BENCH_UI_MAX_CHAMPIONS) return 0;
+            selection->bench_ids[selection->bench_count++] = id;
+            if (id > 0 && rank < selection->candidate_rank) selection->candidate_rank = rank;
         }
     } else {
         bench = json_field(json, root, "benchChampionIds");
         if (bench >= 0 && json->tokens[bench].type == JSMN_ARRAY) {
             for (index = bench + 1; index < json->count && json->tokens[index].start < json->tokens[bench].end;
                  index = json_skip(json, index)) {
-                int rank = champion_rank(config, json_integer(json, index, 0));
-                if (rank < selection->candidate_rank) selection->candidate_rank = rank;
+                int id = json_integer(json, index, 0);
+                int rank = champion_rank(config, id);
+                if (selection->bench_count >= BENCH_UI_MAX_CHAMPIONS) return 0;
+                selection->bench_ids[selection->bench_count++] = id;
+                if (id > 0 && rank < selection->candidate_rank) selection->candidate_rank = rank;
             }
         }
     }
     enabled = json_field(json, root, "benchEnabled");
-    selection->allowed = bench >= 0 && !json_equal(json, enabled, "false");
+    selection->bench_enabled = bench >= 0 && !json_equal(json, enabled, "false");
+    selection->allowed = selection->bench_enabled;
     timer = json_field(json, root, "timer");
+    selection->bench_visible = selection->bench_enabled &&
+        (json_equal(json, json_field(json, timer, "phase"), "FINALIZATION") ||
+         (json_equal(json, json_field(json, root, "allowSubsetChampionPicks"), "true") &&
+          json_equal(json, json_field(json, timer, "phase"), "BAN_PICK")));
     if (json_equal(json, json_field(json, root, "allowSubsetChampionPicks"), "true") &&
         json_equal(json, json_field(json, timer, "phase"), "BAN_PICK")) selection->allowed = 0;
     return 1;
@@ -339,6 +363,9 @@ static int parse_selection(const Json *json, int root, const Config *config, Sel
 /* 0: unrelated event, 1: session data, 2: session deleted, -1: malformed. */
 static int decode_event(Json *json, const char *text, int *root) {
     int index, event, uri;
+    const char *start = text;
+    while (isspace((unsigned char)*start)) ++start;
+    if (!*start) return 0; /* LCU subscription acknowledgement can be empty. */
     if (!json_parse(json, text)) return -1;
     if (json->tokens[0].type != JSMN_ARRAY || json->tokens[0].size != 3) return 0;
     if (!json_equal(json, 1, "8")) return 0;
@@ -625,27 +652,131 @@ static void reset_pick_state(PickState *state) {
     state->best_rank = MAX_CHAMPIONS;
 }
 
+static int selection_has_champion(const Selection *selection, int champion_id) {
+    int index;
+    for (index = 0; index < selection->bench_count; ++index)
+        if (selection->bench_ids[index] == champion_id) return 1;
+    return 0;
+}
+
+static void publish_selection(const Selection *selection) {
+    BenchUiSnapshot snapshot;
+    if (!runtime.ui_started) return;
+    memset(&snapshot, 0, sizeof(snapshot));
+    snapshot.generation = runtime.generation;
+    if (selection) {
+        snapshot.active = selection->active;
+        snapshot.bench_enabled = selection->bench_visible;
+        snapshot.current_champion_id = selection->current;
+        snapshot.count = selection->bench_count;
+        memcpy(snapshot.champion_ids, selection->bench_ids,
+            (size_t)snapshot.count * sizeof(snapshot.champion_ids[0]));
+    }
+    bench_ui_publish(&snapshot);
+}
+
+static void set_manual_target(int champion_id) {
+    if (runtime.manual_target == champion_id) return;
+    runtime.manual_target = champion_id;
+    if (runtime.ui_started) bench_ui_set_target(champion_id);
+}
+
+static void invalidate_session(void) {
+    if (++runtime.generation == 0) ++runtime.generation;
+    set_manual_target(0);
+    publish_selection(NULL);
+}
+
+/* UI commands never perform HTTP calls; the main thread owns this state. */
+static int desired_target(const PickState *state, const Config *config) {
+    int rank = state->selection.candidate_rank;
+    if (!state->selection.active || !state->selection.bench_enabled) return 0;
+    if (!runtime.auto_mode) {
+        int target = runtime.manual_target;
+        return target > 0 && target != state->selection.current &&
+            selection_has_champion(&state->selection, target) ? target : 0;
+    }
+    if (!state->selection.allowed || rank >= config->champion_count || rank >= state->best_rank) return 0;
+    return config->champion_ids[rank];
+}
+
+static void reset_attempts(PickState *state) {
+    state->attempted_target = 0;
+    state->attempts = 0;
+    state->last_status = 0;
+    state->next_attempt = state->rate_limit_until;
+}
+
+static void sync_attempt_target(PickState *state, const Config *config) {
+    int target = desired_target(state, config);
+    if (target != state->attempted_target) {
+        reset_attempts(state);
+        state->attempted_target = target;
+    }
+}
+
+static int apply_ui_command(PickState *state, const Config *config, const BenchUiCommand *command) {
+    if (command->type == BENCH_UI_TOGGLE_AUTO) {
+        runtime.auto_mode = !runtime.auto_mode;
+        set_manual_target(0);
+        state->best_rank = champion_rank(config, state->selection.current);
+        reset_attempts(state);
+        sync_attempt_target(state, config);
+        if (runtime.ui_started) bench_ui_set_mode(runtime.auto_mode);
+        log_line("INFO", "Auto mode %s.", runtime.auto_mode ? "ON" : "OFF");
+        return 1;
+    }
+    if (command->type != BENCH_UI_MANUAL_CLICK || runtime.auto_mode ||
+        command->generation != runtime.generation || !state->selection.active ||
+        !state->selection.bench_enabled || command->champion_id <= 0 ||
+        (command->champion_id != state->selection.current &&
+         !selection_has_champion(&state->selection, command->champion_id))) return 0;
+    set_manual_target(command->champion_id == state->selection.current ? 0 : command->champion_id);
+    reset_attempts(state);
+    sync_attempt_target(state, config);
+    if (runtime.manual_target)
+        log_line("INFO", "Manual click reserved champion #%d.", runtime.manual_target);
+    else log_line("INFO", "Clicked champion #%d is already selected.", command->champion_id);
+    return 1;
+}
+
+static int drain_ui_commands(PickState *state, const Config *config) {
+    BenchUiCommand command;
+    int changed = 0;
+    if (!runtime.ui_started) return 0;
+    while (bench_ui_pop_command(&command))
+        if (apply_ui_command(state, config, &command)) changed = 1;
+    return changed;
+}
+
 static void update_selection(PickState *state, const Selection *selection, const Config *config) {
     int current_rank;
     if (!selection->active) {
-        if (state->selection.active) log_line("INFO", "Champion selection ended.");
+        if (state->selection.active || runtime.manual_target) {
+            log_line("INFO", "Champion selection ended.");
+            invalidate_session();
+        }
         reset_pick_state(state);
+        publish_selection(NULL);
         return;
     }
-    if (!state->selection.active) log_line("INFO", "Champion selection detected.");
+    if (!state->selection.active) {
+        invalidate_session();
+        log_line("INFO", "Champion selection detected.");
+    }
     current_rank = champion_rank(config, selection->current);
-    if (current_rank < config->champion_count && current_rank < state->best_rank) {
+    if (runtime.auto_mode && current_rank < config->champion_count && current_rank < state->best_rank) {
         state->best_rank = current_rank;
         log_line("INFO", "Holding champion #%d (priority %d/%d).",
             selection->current, current_rank + 1, config->champion_count);
     }
-    if (selection->candidate_rank != state->selection.candidate_rank ||
-        selection->candidate_rank >= config->champion_count || !selection->allowed) {
-        state->attempts = 0;
-        state->next_attempt = state->rate_limit_until;
-        state->last_status = 0;
+    if (runtime.manual_target && selection->current == runtime.manual_target) {
+        log_line("INFO", "Manual target champion #%d is selected.", runtime.manual_target);
+        set_manual_target(0);
     }
     state->selection = *selection;
+    sync_attempt_target(state, config);
+    publish_selection(selection);
 }
 
 static int refresh_selection(Rest *rest, PickState *state, const Config *config) {
@@ -671,60 +802,65 @@ static int refresh_selection(Rest *rest, PickState *state, const Config *config)
 
 static void attempt_pick(Rest *rest, PickState *state, const Config *config) {
     wchar_t path[160];
-    int status, rank = state->selection.candidate_rank, target;
+    int status, target;
     ULONGLONG now = GetTickCount64();
-    if (!state->selection.active || !state->selection.allowed ||
-        rank >= config->champion_count || rank >= state->best_rank ||
-        state->attempts >= MAX_ATTEMPTS || now < state->next_attempt ||
-        now < state->rate_limit_until || stopping()) return;
-    target = config->champion_ids[rank];
+    sync_attempt_target(state, config);
+    target = state->attempted_target;
+    if (!target || now < state->next_attempt || now < state->rate_limit_until || stopping()) return;
     swprintf(path, sizeof(path) / sizeof(path[0]),
         L"/lol-champ-select/v1/session/bench/swap/%d", target);
-    ++state->attempts;
+    if (state->attempts < UINT_MAX) ++state->attempts;
     status = rest_request(rest, L"POST", path, NULL);
     now = GetTickCount64();
     if (status == 429) state->rate_limit_until = now + 2000;
     state->next_attempt = now + config->retry_ms;
     if (state->next_attempt < state->rate_limit_until) state->next_attempt = state->rate_limit_until;
     if (status >= 200 && status < 300) {
-        state->best_rank = rank;
-        log_line("SUCCESS", "Selected champion #%d (priority %d/%d, HTTP %d, attempt %d).",
-            target, rank + 1, config->champion_count, status, state->attempts);
+        if (runtime.auto_mode) {
+            int rank = champion_rank(config, target);
+            state->best_rank = rank;
+            log_line("SUCCESS", "Selected champion #%d (priority %d/%d, HTTP %d, attempt %u).",
+                target, rank + 1, config->champion_count, status, state->attempts);
+        } else {
+            log_line("SUCCESS", "Selected manual champion #%d (HTTP %d, attempt %u).",
+                target, status, state->attempts);
+            set_manual_target(0);
+        }
+        state->selection.current = target;
+        sync_attempt_target(state, config);
+        publish_selection(&state->selection);
     } else {
-        if (state->attempts == 1 || state->last_status != status || state->attempts == MAX_ATTEMPTS)
-            log_line("WARN", "Swap #%d rejected/failed (HTTP %d, attempt %d/%d).",
-                target, status, state->attempts, MAX_ATTEMPTS);
+        if (state->attempts == 1 || state->last_status != status || state->attempts % 25 == 0)
+            log_line("WARN", "Swap #%d rejected/failed (HTTP %d, attempt %u); retrying while the target is available.",
+                target, status, state->attempts);
         state->last_status = status;
-        if (status == 401 || status == 404 || (status >= 300 && status < 400))
-            state->attempts = MAX_ATTEMPTS;
-        if (state->attempts >= MAX_ATTEMPTS)
-            log_line("INFO", "Waiting for target availability to change or for the next selection.");
     }
 }
 
 static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
     Buffer *message = &socket->message;
     PickState state;
-    HANDLE events[2] = {stop_event, socket->ready};
+    HANDLE events[3] = {stop_event, bench_ui_command_event(), socket->ready};
     ULONGLONG next_refresh;
     reset_pick_state(&state);
     message->length = 0;
     if (!socket_receive_more(socket)) return 0;
     if (!refresh_selection(rest, &state, config)) return 0;
+    if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
     attempt_pick(rest, &state, config);
     next_refresh = GetTickCount64() + 2000;
     while (!stopping()) {
         ULONGLONG now = GetTickCount64(), due = next_refresh;
         DWORD wait_result;
-        int needs_retry = state.selection.active && state.selection.allowed &&
-            state.selection.candidate_rank < config->champion_count &&
-            state.selection.candidate_rank < state.best_rank &&
-            (state.attempts > 0 || state.next_attempt > 0) && state.attempts < MAX_ATTEMPTS;
+        int needs_retry = desired_target(&state, config) && (state.attempts > 0 || state.next_attempt > 0);
         if (needs_retry && state.next_attempt < due) due = state.next_attempt;
-        wait_result = WaitForMultipleObjects(2, events, FALSE,
+        wait_result = WaitForMultipleObjects(3, events, FALSE,
             bounded_wait(now >= due ? 0 : (DWORD)(due - now)));
         if (wait_result == WAIT_OBJECT_0 || stopping()) break;
         if (wait_result == WAIT_OBJECT_0 + 1) {
+            if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
+            attempt_pick(rest, &state, config);
+        } else if (wait_result == WAIT_OBJECT_0 + 2) {
             int root = -1, kind;
             Selection selection;
             if (socket->error) {
@@ -746,6 +882,7 @@ static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
                 } else if (kind < 0) log_line("WARN", "Ignored malformed WebSocket event (%zu bytes, parser error %d).",
                     message->length, document.parse_error);
                 message->length = 0;
+                if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
                 attempt_pick(rest, &state, config);
             }
             if (!socket_receive_more(socket)) return 0;
@@ -756,6 +893,21 @@ static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
         } else return 0;
     }
     return 1;
+}
+
+static void wait_for_client(const Config *config) {
+    HANDLE events[2] = {stop_event, bench_ui_command_event()};
+    PickState inactive;
+    ULONGLONG until = GetTickCount64() + config->reconnect_ms;
+    reset_pick_state(&inactive);
+    while (!stopping()) {
+        ULONGLONG now = GetTickCount64();
+        DWORD result;
+        if (now >= until) break;
+        result = WaitForMultipleObjects(2, events, FALSE, bounded_wait((DWORD)(until - now)));
+        if (result != WAIT_OBJECT_0 + 1) break;
+        drain_ui_commands(&inactive, config);
+    }
 }
 
 static int self_test(void) {
@@ -769,9 +921,22 @@ static int self_test(void) {
     config.champion_ids[0] = 103;
     config.champion_count = 1;
     CHECK(json_parse(&document, modern) && parse_selection(&document, 0, &config, &selection) &&
-        selection.active && selection.candidate_rank == 0 && selection.allowed && selection.current == 99);
+        selection.active && selection.candidate_rank == 0 && selection.allowed && selection.bench_visible && selection.current == 99);
     CHECK(json_parse(&document, legacy) && parse_selection(&document, 0, &config, &selection) && selection.candidate_rank == 0);
-    CHECK(json_parse(&document, cards) && parse_selection(&document, 0, &config, &selection) && !selection.allowed);
+    CHECK(json_parse(&document, cards) && parse_selection(&document, 0, &config, &selection) &&
+        !selection.allowed && selection.bench_enabled && selection.bench_visible);
+    CHECK(json_parse(&document, "{\"localPlayerCellId\":0,\"myTeam\":[{\"cellId\":0,\"championId\":99}],\"benchEnabled\":true,\"benchChampions\":[{\"championId\":103},{\"championId\":0},{},{\"championId\":235}],\"timer\":{\"phase\":\"FINALIZATION\"}}") &&
+        parse_selection(&document, 0, &config, &selection) && selection.bench_count == 4 &&
+        selection.bench_ids[0] == 103 && selection.bench_ids[1] == 0 && selection.bench_ids[2] == 0 &&
+        selection.bench_ids[3] == 235 && selection.candidate_rank == 0 && selection.bench_visible);
+    CHECK(json_parse(&document, "{\"localPlayerCellId\":0,\"myTeam\":[{\"cellId\":0,\"championId\":99}],\"benchEnabled\":true,\"benchChampionIds\":[103,0,null,235],\"timer\":{\"phase\":\"FINALIZATION\"}}") &&
+        parse_selection(&document, 0, &config, &selection) && selection.bench_count == 4 &&
+        selection.bench_ids[0] == 103 && selection.bench_ids[1] == 0 && selection.bench_ids[2] == 0 &&
+        selection.bench_ids[3] == 235 && selection.candidate_rank == 0 && selection.bench_visible);
+    CHECK(json_parse(&document, "{\"localPlayerCellId\":0,\"myTeam\":[{\"cellId\":0,\"championId\":99}],\"benchEnabled\":true,\"benchChampions\":[{\"championId\":103}],\"allowSubsetChampionPicks\":true,\"timer\":{\"phase\":\"GAME_STARTING\"}}") &&
+        parse_selection(&document, 0, &config, &selection) && selection.bench_enabled && !selection.bench_visible);
+    CHECK(json_parse(&document, "{\"localPlayerCellId\":0,\"myTeam\":[{\"cellId\":0,\"championId\":99}],\"benchEnabled\":true,\"benchChampions\":[{\"championId\":103}],\"allowSubsetChampionPicks\":false,\"timer\":{\"phase\":\"BAN_PICK\"}}") &&
+        parse_selection(&document, 0, &config, &selection) && selection.bench_enabled && !selection.bench_visible);
     config.champion_ids[0] = 157;
     CHECK(json_parse(&document, modern) && parse_selection(&document, 0, &config, &selection) && selection.candidate_rank == 1);
     {
@@ -792,12 +957,73 @@ static int self_test(void) {
     CHECK(!json_parse(&document, "{} {}"));
     CHECK(decode_event(&document, "[8,\"OnJsonApiEvent\",{\"uri\":\"/lol-champ-select/v1/session\",\"eventType\":\"Delete\",\"data\":null}]", &root) == 2);
     CHECK(decode_event(&document, "[8,\"OnJsonApiEvent\",{\"uri\":\"/other\",\"data\":{}}]", &root) == 0);
+    CHECK(decode_event(&document, " \r\n", &root) == 0);
     {
         Credentials credentials = {12345, "secret"};
         wchar_t auth[512];
         auth_header(&credentials, auth, 512);
         CHECK(wcscmp(auth, L"Authorization: Basic cmlvdDpzZWNyZXQ=\r\n") == 0);
     }
+    {
+        PickState state;
+        BenchUiCommand command;
+        Selection inactive = {0};
+        char list[] = "103,99,81";
+        unsigned long generation;
+        CHECK(parse_champions(list, 1, &config));
+        reset_pick_state(&state);
+        state.selection.active = 1;
+        state.selection.allowed = 1;
+        state.selection.bench_enabled = 1;
+        state.selection.current = 157;
+        state.selection.candidate_rank = 0;
+        state.selection.bench_count = 2;
+        state.selection.bench_ids[0] = 103;
+        state.selection.bench_ids[1] = 235;
+        memset(&runtime, 0, sizeof(runtime));
+        runtime.auto_mode = 1;
+        runtime.generation = 42;
+        CHECK(desired_target(&state, &config) == 103);
+        command.type = BENCH_UI_TOGGLE_AUTO;
+        command.champion_id = 0;
+        command.generation = runtime.generation;
+        CHECK(apply_ui_command(&state, &config, &command) && !runtime.auto_mode && !desired_target(&state, &config));
+        command.type = BENCH_UI_MANUAL_CLICK;
+        command.champion_id = 235;
+        CHECK(apply_ui_command(&state, &config, &command) && desired_target(&state, &config) == 235);
+        state.selection.allowed = 0;
+        state.selection.bench_visible = 0;
+        state.attempts = 1000;
+        CHECK(desired_target(&state, &config) == 235); /* UI visibility must not cancel an existing manual reservation. */
+        command.generation = runtime.generation - 1;
+        command.champion_id = 103;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.manual_target == 235);
+        command.generation = runtime.generation;
+        state.rate_limit_until = 12345;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.manual_target == 103 &&
+            state.next_attempt == state.rate_limit_until);
+        state.selection.current = 103;
+        CHECK(apply_ui_command(&state, &config, &command) && !runtime.manual_target && !desired_target(&state, &config));
+        state.selection.current = 81;
+        state.selection.allowed = 1;
+        command.type = BENCH_UI_TOGGLE_AUTO;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.auto_mode &&
+            state.best_rank == 2 && desired_target(&state, &config) == 103);
+        command.type = BENCH_UI_MANUAL_CLICK;
+        command.champion_id = 235;
+        CHECK(!apply_ui_command(&state, &config, &command) && !runtime.manual_target);
+        runtime.auto_mode = 0;
+        runtime.manual_target = 235;
+        generation = runtime.generation;
+        update_selection(&state, &inactive, &config);
+        CHECK(runtime.generation != generation && !runtime.manual_target && !state.selection.active);
+        CHECK(!apply_ui_command(&state, &config, &command));
+        runtime.manual_target = 235;
+        invalidate_session();
+        CHECK(!runtime.manual_target && !runtime.auto_mode);
+        memset(&runtime, 0, sizeof(runtime));
+    }
+    CHECK(bench_ui_self_test() == 0);
     printf("Self-test: %d/%d passed.\n", tests - failed, tests);
     return failed ? 1 : 0;
 #undef CHECK
@@ -809,7 +1035,7 @@ int wmain(int argc, wchar_t **argv) {
     size_t priority_length = 0;
     wchar_t config_path[PATH_CAP], log_path[PATH_CAP], *slash;
     const wchar_t *config_argument = L"config.ini";
-    int index, seconds = 0, waiting_logged = 0;
+    int index, seconds = 0, waiting_logged = 0, headless = 0;
     DWORD length = GetModuleFileNameW(NULL, base_dir, PATH_CAP);
     if (!length || length >= PATH_CAP || !(slash = wcsrchr(base_dir, L'\\'))) return 1;
     *slash = L'\0';
@@ -819,14 +1045,15 @@ int wmain(int argc, wchar_t **argv) {
             free(document.tokens);
             return result;
         }
-        if (wcscmp(argv[index], L"--config") == 0 && index + 1 < argc) config_argument = argv[++index];
+        if (wcscmp(argv[index], L"--headless") == 0) headless = 1;
+        else if (wcscmp(argv[index], L"--config") == 0 && index + 1 < argc) config_argument = argv[++index];
         else if (wcscmp(argv[index], L"--seconds") == 0 && index + 1 < argc) {
             wchar_t *end;
             long value = wcstol(argv[++index], &end, 10);
             if (*end || value < 1 || value > 86400) { fprintf(stderr, "--seconds must be 1..86400\n"); return 1; }
             seconds = (int)value;
         } else {
-            puts("Usage: lcu_auto_pick.exe [--config file.ini] [--seconds 1..86400] [--self-test]");
+            puts("Usage: lcu_auto_pick.exe [--config file.ini] [--seconds 1..86400] [--headless] [--self-test]");
             return wcscmp(argv[index], L"--help") == 0 ? 0 : 1;
         }
     }
@@ -837,12 +1064,25 @@ int wmain(int argc, wchar_t **argv) {
     stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!stop_event) { fclose(log_stream); return 1; }
     SetConsoleCtrlHandler(on_console, TRUE);
+    runtime.auto_mode = config.auto_mode;
+    runtime.generation = 1;
+    if (!bench_ui_start(stop_event, runtime.auto_mode, headless)) {
+        log_line("ERROR", "Could not initialize the bench interface.");
+        SetConsoleCtrlHandler(on_console, FALSE);
+        CloseHandle(stop_event);
+        fclose(log_stream);
+        return 1;
+    }
+    runtime.ui_started = 1;
+    publish_selection(NULL);
     if (seconds) deadline = GetTickCount64() + (ULONGLONG)seconds * 1000;
     priorities[0] = '\0';
     for (index = 0; index < config.champion_count; ++index)
         priority_length += (size_t)snprintf(priorities + priority_length, sizeof(priorities) - priority_length,
             "%s%d", index ? "," : "", config.champion_ids[index]);
     log_line("INFO", "Started. Priority IDs [%s], retry %lu ms. Press Ctrl+C to stop.", priorities, config.retry_ms);
+    log_line("INFO", "Auto mode %s. %s", runtime.auto_mode ? "ON" : "OFF",
+        headless ? "Bench interface disabled (--headless)." : "Use the bench-side toggle to change mode.");
     log_line("INFO", "Dynamic message buffers enabled (no fixed message-size limit).");
     while (!stopping()) {
         Credentials credentials;
@@ -854,7 +1094,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!discover_credentials(&config, &credentials)) {
             if (!waiting_logged) log_line("INFO", "Waiting for League client / lockfile. Check config.ini if needed.");
             waiting_logged = 1;
-            WaitForSingleObject(stop_event, bounded_wait(config.reconnect_ms));
+            wait_for_client(&config);
             continue;
         }
         waiting_logged = 0;
@@ -863,15 +1103,19 @@ int wmain(int argc, wchar_t **argv) {
             log_line("INFO", "Connected to local LCU. Watching bench events.");
             monitor(&rest, &socket, &config);
         } else if (!stopping()) log_line("WARN", "Could not connect to LCU; retrying.");
+        invalidate_session();
         socket_close(&socket);
         rest_close(&rest);
         SecureZeroMemory(&credentials, sizeof(credentials));
         if (!stopping()) {
             log_line("INFO", "Reconnecting to League client.");
-            WaitForSingleObject(stop_event, bounded_wait(config.reconnect_ms));
+            wait_for_client(&config);
         }
     }
     log_line("INFO", "Stopped.");
+    SetEvent(stop_event);
+    bench_ui_stop();
+    runtime.ui_started = 0;
     SetConsoleCtrlHandler(on_console, FALSE);
     CloseHandle(stop_event);
     fclose(log_stream);

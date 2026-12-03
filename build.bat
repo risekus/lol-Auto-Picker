@@ -16,7 +16,7 @@ if errorlevel 1 exit /b 1
 :compile
 if not exist "build" mkdir "build"
 if not exist "build" exit /b 1
-cl /nologo /std:c17 /utf-8 /O2 /W4 /WX /MT /DUNICODE /D_UNICODE /Fo"build\main.obj" /Fe:lcu_auto_pick.exe main.c winhttp.lib
+cl /nologo /std:c17 /utf-8 /O2 /W4 /WX /MT /DUNICODE /D_UNICODE /Fobuild\ /Fe:lcu_auto_pick.exe main.c bench_ui.c winhttp.lib user32.lib gdi32.lib
 if errorlevel 1 exit /b 1
 echo.
 echo Built: %CD%\lcu_auto_pick.exe
