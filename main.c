@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <errno.h>
+#include <math.h>
 #define JSMN_STATIC
 #define JSMN_STRICT
 #include "jsmn.h"
@@ -30,6 +31,7 @@ typedef struct {
     int champion_ids[MAX_CHAMPIONS], champion_count;
     int auto_mode;
     DWORD retry_ms, reconnect_ms;
+    DWORD control_champion_period_ms, control_finish_before_ms;
     wchar_t lockfile[PATH_CAP], log_file[PATH_CAP];
 } Config;
 typedef struct { int port; char password[256]; } Credentials;
@@ -38,6 +40,8 @@ typedef struct { const char *text; jsmntok_t *tokens; size_t capacity; int count
 typedef struct {
     int active, candidate_rank, current, allowed, bench_enabled, bench_visible;
     int bench_count, bench_ids[BENCH_UI_MAX_CHAMPIONS];
+    int finalization, game_starting, deadline_known;
+    ULONGLONG phase_deadline;
 } Selection;
 typedef struct {
     HINTERNET session, connection, request, socket, closing;
@@ -55,8 +59,19 @@ typedef struct {
     ULONGLONG next_attempt, rate_limit_until;
 } PickState;
 typedef struct {
+    int active, final_id, count, ids[BENCH_UI_MAX_CHAMPIONS];
+    int current_id, target_id, finishing, held;
+    ULONGLONG next_step_at, confirmed_at, max_rtt_ms;
+    ULONGLONG released_at[BENCH_UI_MAX_CHAMPIONS];
+    ULONGLONG retry_after[BENCH_UI_MAX_CHAMPIONS];
+    unsigned char release_known[BENCH_UI_MAX_CHAMPIONS];
+    unsigned char missed_logged[BENCH_UI_MAX_CHAMPIONS];
+} ControlState;
+typedef struct {
     int auto_mode, manual_target, ui_started;
     unsigned long generation;
+    wchar_t config_path[PATH_CAP];
+    ControlState control;
 } Runtime;
 
 static HANDLE stop_event;
@@ -66,6 +81,33 @@ static wchar_t base_dir[PATH_CAP];
 static Json document;
 static Buffer response_body;
 static Runtime runtime;
+static INIT_ONCE clock_once = INIT_ONCE_STATIC_INIT;
+static LARGE_INTEGER clock_frequency;
+
+static BOOL CALLBACK initialize_monotonic_clock(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    if (!QueryPerformanceFrequency(&clock_frequency) || clock_frequency.QuadPart <= 0)
+        clock_frequency.QuadPart = 0;
+    return TRUE;
+}
+
+static ULONGLONG monotonic_ms(void) {
+    LARGE_INTEGER counter;
+    if (InitOnceExecuteOnce(&clock_once, initialize_monotonic_clock, NULL, NULL) &&
+        clock_frequency.QuadPart > 0 && QueryPerformanceCounter(&counter) && counter.QuadPart >= 0) {
+        ULONGLONG ticks = (ULONGLONG)counter.QuadPart;
+        ULONGLONG frequency = (ULONGLONG)clock_frequency.QuadPart;
+        ULONGLONG seconds = ticks / frequency;
+        ULONGLONG remainder = ticks % frequency;
+        ULONGLONG fractional = (ULONGLONG)((double)remainder / (double)frequency * 1000.0);
+        if (fractional > 999) fractional = 999;
+        if (seconds <= (ULLONG_MAX - fractional) / 1000ULL)
+            return seconds * 1000ULL + fractional;
+    }
+    return GetTickCount64(); /* Only used if the high-resolution clock is unavailable. */
+}
 
 static int buffer_reserve(Buffer *buffer, size_t minimum) {
     size_t capacity;
@@ -127,12 +169,12 @@ static BOOL WINAPI on_console(DWORD reason) {
 
 static int stopping(void) {
     return WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0 ||
-        (deadline && GetTickCount64() >= deadline);
+        (deadline && monotonic_ms() >= deadline);
 }
 
 static DWORD bounded_wait(DWORD milliseconds) {
     if (deadline) {
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = monotonic_ms();
         if (now >= deadline) return 0;
         if (deadline - now < milliseconds) return (DWORD)(deadline - now);
     }
@@ -203,6 +245,8 @@ static int load_config(const wchar_t *path, Config *config) {
     memset(config, 0, sizeof(*config));
     config->retry_ms = 200;
     config->reconnect_ms = 2000;
+    config->control_champion_period_ms = 2950;
+    config->control_finish_before_ms = 1000;
     config->auto_mode = 1;
     wcscpy(config->lockfile, L"auto");
     wcscpy(config->log_file, L"auto_pick.log");
@@ -228,6 +272,14 @@ static int load_config(const wchar_t *path, Config *config) {
             found_id = ok;
         } else if (strcmp(key, "auto_mode") == 0) {
             ok = parse_integer(value, 0, 1, &config->auto_mode);
+        } else if (strcmp(key, "control_champion_period_ms") == 0 ||
+                   strcmp(key, "control_interval_ms") == 0 || strcmp(key, "control_finish_before_ms") == 0) {
+            int interval = strcmp(key, "control_finish_before_ms") != 0;
+            ok = parse_integer(value, interval ? 100 : 1, interval ? 60000 : 600000, &number);
+            if (ok) {
+                if (interval) config->control_champion_period_ms = (DWORD)number;
+                else config->control_finish_before_ms = (DWORD)number;
+            }
         } else if (strcmp(key, "retry_ms") == 0 || strcmp(key, "reconnect_ms") == 0) {
             int retry = strcmp(key, "retry_ms") == 0;
             ok = parse_integer(value, retry ? 100 : 500, 30000, &number);
@@ -246,6 +298,125 @@ static int load_config(const wchar_t *path, Config *config) {
         return 0;
     }
     return 1;
+}
+
+static int config_append(Buffer *buffer, const char *data, size_t length) {
+    if (!buffer_room(buffer, length)) return 0;
+    memcpy(buffer->data + buffer->length, data, length);
+    buffer->length += length;
+    buffer->data[buffer->length] = '\0';
+    return 1;
+}
+
+static int config_append_mode(Buffer *buffer, int enabled, const char *eol) {
+    if (buffer->length && buffer->data[buffer->length - 1] != '\n' &&
+        !config_append(buffer, eol, strlen(eol))) return 0;
+    return config_append(buffer, enabled ? "auto_mode=1" : "auto_mode=0", 11) &&
+        config_append(buffer, eol, strlen(eol));
+}
+
+/* Preserve UTF-8 bytes, comments and unrelated settings; replace the complete
+ * file only after its same-directory temporary file has been flushed. */
+static int save_auto_mode(const wchar_t *path, int enabled) {
+    Buffer source = {0}, output = {0};
+    FILE *file = _wfopen(path, L"rb");
+    char chunk[4096];
+    wchar_t temporary[PATH_CAP] = {0};
+    HANDLE replacement = INVALID_HANDLE_VALUE;
+    size_t length, offset = 0;
+    int in_section = 0, found_section = 0, found_mode = 0, ok = 0, attempt;
+    DWORD error = ERROR_NOT_ENOUGH_MEMORY;
+    const char *eol = "\r\n", *first_newline;
+    if (!file) { SetLastError(ERROR_OPEN_FAILED); return 0; }
+    while ((length = fread(chunk, 1, sizeof(chunk), file)) != 0)
+        if (!config_append(&source, chunk, length)) goto cleanup;
+    if (ferror(file)) { error = ERROR_READ_FAULT; goto cleanup; }
+    if (!source.length || memchr(source.data, '\0', source.length)) {
+        error = ERROR_INVALID_DATA;
+        goto cleanup;
+    }
+    fclose(file);
+    file = NULL;
+    first_newline = (const char *)memchr(source.data, '\n', source.length);
+    if (first_newline && (first_newline == source.data || first_newline[-1] != '\r')) eol = "\n";
+    while (offset < source.length) {
+        const char *newline = (const char *)memchr(source.data + offset, '\n', source.length - offset);
+        size_t end = newline ? (size_t)(newline - source.data) + 1 : source.length;
+        size_t begin = offset, content_end = end, equals, value_end;
+        int mode_line = 0;
+        if (!offset && source.length >= 3 && memcmp(source.data, "\xEF\xBB\xBF", 3) == 0) begin += 3;
+        while (begin < content_end && isspace((unsigned char)source.data[begin])) ++begin;
+        while (content_end > begin && isspace((unsigned char)source.data[content_end - 1])) --content_end;
+        if (begin < content_end && source.data[begin] == '[') {
+            if (in_section && !found_mode && !config_append_mode(&output, enabled, eol)) goto cleanup;
+            in_section = content_end - begin == 11 && memcmp(source.data + begin, "[auto_pick]", 11) == 0;
+            if (in_section) found_section = 1;
+            found_mode = 0;
+        } else if (in_section && begin < content_end && source.data[begin] != ';' && source.data[begin] != '#') {
+            for (equals = begin; equals < content_end && source.data[equals] != '='; ++equals) {}
+            value_end = equals;
+            while (value_end > begin && isspace((unsigned char)source.data[value_end - 1])) --value_end;
+            if (equals < content_end && value_end - begin == 9 &&
+                memcmp(source.data + begin, "auto_mode", 9) == 0) {
+                size_t value_begin = equals + 1;
+                while (value_begin < content_end && isspace((unsigned char)source.data[value_begin])) ++value_begin;
+                if (!config_append(&output, source.data + offset, value_begin - offset) ||
+                    !config_append(&output, enabled ? "1" : "0", 1) ||
+                    !config_append(&output, source.data + content_end, end - content_end)) goto cleanup;
+                found_mode = mode_line = 1;
+            }
+        }
+        if (!mode_line && !config_append(&output, source.data + offset, end - offset)) goto cleanup;
+        offset = end;
+    }
+    if (in_section && !found_mode && !config_append_mode(&output, enabled, eol)) goto cleanup;
+    if (!found_section) { error = ERROR_INVALID_DATA; goto cleanup; }
+    for (attempt = 0; attempt < 16; ++attempt) {
+        int written = swprintf(temporary, PATH_CAP, L"%ls.tmp.%lu.%llu.%d", path,
+            GetCurrentProcessId(), GetTickCount64(), attempt);
+        if (written < 0 || written >= PATH_CAP) { temporary[0] = L'\0'; error = ERROR_FILENAME_EXCED_RANGE; goto cleanup; }
+        replacement = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (replacement != INVALID_HANDLE_VALUE) break;
+        error = GetLastError();
+        temporary[0] = L'\0';
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) goto cleanup;
+    }
+    if (replacement == INVALID_HANDLE_VALUE) goto cleanup;
+    offset = 0;
+    while (offset < output.length) {
+        DWORD written = 0;
+        DWORD wanted = (DWORD)((output.length - offset) > sizeof(chunk) ? sizeof(chunk) : output.length - offset);
+        if (!WriteFile(replacement, output.data + offset, wanted, &written, NULL)) { error = GetLastError(); goto cleanup; }
+        if (!written) { error = ERROR_WRITE_FAULT; goto cleanup; }
+        offset += written;
+    }
+    if (!FlushFileBuffers(replacement)) { error = GetLastError(); goto cleanup; }
+    CloseHandle(replacement);
+    replacement = INVALID_HANDLE_VALUE;
+    if (!ReplaceFileW(path, temporary, NULL, 0, NULL, NULL)) { error = GetLastError(); goto cleanup; }
+    temporary[0] = L'\0';
+    ok = 1;
+cleanup:
+    if (file) fclose(file);
+    if (replacement != INVALID_HANDLE_VALUE) CloseHandle(replacement);
+    if (temporary[0]) DeleteFileW(temporary);
+    free(source.data);
+    free(output.data);
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
+static void set_auto_mode(int enabled) {
+    int changed = runtime.auto_mode != enabled;
+    runtime.auto_mode = enabled;
+    if (runtime.ui_started) bench_ui_set_mode(enabled);
+    if (changed && runtime.config_path[0]) {
+        if (save_auto_mode(runtime.config_path, enabled))
+            log_line("INFO", "Saved auto_mode=%d to the configuration.", enabled);
+        else
+            log_line("WARN", "Could not save auto_mode=%d (Windows error %lu). Current mode remains active; next launch uses the previous setting.",
+                enabled, GetLastError());
+    }
 }
 
 static int json_parse(Json *json, const char *text) {
@@ -309,6 +480,43 @@ static int json_integer(const Json *json, int index, int fallback) {
     return parse_integer(value, 0, INT_MAX, &number) ? number : fallback;
 }
 
+static int json_number(const Json *json, int index, double *number) {
+    char text[64], *end;
+    int length;
+    if (index < 0 || index >= json->count || json->tokens[index].type != JSMN_PRIMITIVE) return 0;
+    length = json->tokens[index].end - json->tokens[index].start;
+    if (length <= 0 || length >= (int)sizeof(text)) return 0;
+    memcpy(text, json->text + json->tokens[index].start, (size_t)length);
+    text[length] = '\0';
+    errno = 0;
+    *number = strtod(text, &end);
+    return end != text && !*end && errno != ERANGE && isfinite(*number);
+}
+
+static double epoch_milliseconds(void) {
+    FILETIME file_time;
+    ULARGE_INTEGER value;
+    GetSystemTimeAsFileTime(&file_time);
+    value.LowPart = file_time.dwLowDateTime;
+    value.HighPart = file_time.dwHighDateTime;
+    return (double)(value.QuadPart / 10000ULL) - 11644473600000.0;
+}
+
+static void parse_selection_timer(const Json *json, int timer, Selection *selection) {
+    double remaining, internal_now;
+    int phase = json_field(json, timer, "phase");
+    selection->finalization = json_equal(json, phase, "FINALIZATION");
+    selection->game_starting = json_equal(json, phase, "GAME_STARTING");
+    if (!selection->finalization || json_equal(json, json_field(json, timer, "isInfinite"), "true") ||
+        !json_number(json, json_field(json, timer, "adjustedTimeLeftInPhase"), &remaining) || remaining < 0) return;
+    if (json_number(json, json_field(json, timer, "internalNowInEpochMs"), &internal_now) && internal_now > 0)
+        remaining -= epoch_milliseconds() - internal_now;
+    if (remaining < 0) remaining = 0;
+    if (remaining > 86400000.0) return;
+    selection->deadline_known = 1;
+    selection->phase_deadline = monotonic_ms() + (ULONGLONG)remaining;
+}
+
 static int parse_selection(const Json *json, int root, const Config *config, Selection *selection) {
     int local, team, bench, index, timer, enabled;
     memset(selection, 0, sizeof(*selection));
@@ -357,6 +565,7 @@ static int parse_selection(const Json *json, int root, const Config *config, Sel
           json_equal(json, json_field(json, timer, "phase"), "BAN_PICK")));
     if (json_equal(json, json_field(json, root, "allowSubsetChampionPicks"), "true") &&
         json_equal(json, json_field(json, timer, "phase"), "BAN_PICK")) selection->allowed = 0;
+    parse_selection_timer(json, timer, selection);
     return 1;
 }
 
@@ -681,16 +890,88 @@ static void set_manual_target(int champion_id) {
     if (runtime.ui_started) bench_ui_set_target(champion_id);
 }
 
+static void publish_control(void) {
+    if (runtime.ui_started)
+        bench_ui_set_control(runtime.control.active, runtime.control.final_id,
+            runtime.control.count, runtime.control.finishing);
+}
+
+static void clear_control(void) {
+    memset(&runtime.control, 0, sizeof(runtime.control));
+    publish_control();
+}
+
 static void invalidate_session(void) {
     if (++runtime.generation == 0) ++runtime.generation;
     set_manual_target(0);
+    if (runtime.control.active) {
+        clear_control();
+        set_auto_mode(0);
+        log_line("INFO", "Control stopped because the champion-selection session changed.");
+    }
     publish_selection(NULL);
+}
+
+static int control_index(int champion_id) {
+    int index;
+    for (index = 0; index < runtime.control.count; ++index)
+        if (runtime.control.ids[index] == champion_id) return index;
+    return -1;
+}
+
+/* Only successful writes and fresh REST reads confirm ownership. Queued older
+ * WebSocket snapshots must not restart a champion's bench clock. */
+static void control_observe_current(int current_id, ULONGLONG released_at, ULONGLONG observed_at) {
+    ControlState *control = &runtime.control;
+    int previous, current;
+    if (!control->active || current_id <= 0) return;
+    if (current_id != control->current_id) {
+        previous = control_index(control->current_id);
+        current = control_index(current_id);
+        if (previous >= 0) {
+            control->released_at[previous] = released_at;
+            control->release_known[previous] = 1;
+            control->retry_after[previous] = 0;
+            control->missed_logged[previous] = 0;
+        }
+        if (current >= 0) {
+            control->release_known[current] = 0;
+            control->retry_after[current] = 0;
+            control->missed_logged[current] = 0;
+        }
+        control->current_id = current_id;
+        control->target_id = 0;
+        control->next_step_at = 0;
+    }
+    control->confirmed_at = observed_at;
+}
+
+static ULONGLONG control_member_due(const Config *config, int index) {
+    const ControlState *control = &runtime.control;
+    ULONGLONG margin = control->max_rtt_ms + 20;
+    ULONGLONG period = config->control_champion_period_ms;
+    ULONGLONG safe_period;
+    if (margin < 50) margin = 50;
+    safe_period = margin < 3000 ? 3000 - margin : 1;
+    if (period > safe_period) period = safe_period;
+    return control->released_at[index] + period;
+}
+
+static int control_next_target(void) {
+    const ControlState *control = &runtime.control;
+    return control->active && !control->held ? control->target_id : 0;
 }
 
 /* UI commands never perform HTTP calls; the main thread owns this state. */
 static int desired_target(const PickState *state, const Config *config) {
     int rank = state->selection.candidate_rank;
     if (!state->selection.active || !state->selection.bench_enabled) return 0;
+    if (runtime.control.active) {
+        int target = control_next_target();
+        if (monotonic_ms() < runtime.control.next_step_at) return 0;
+        return target > 0 && target != runtime.control.current_id &&
+            selection_has_champion(&state->selection, target) ? target : 0;
+    }
     if (!runtime.auto_mode) {
         int target = runtime.manual_target;
         return target > 0 && target != state->selection.current &&
@@ -707,6 +988,104 @@ static void reset_attempts(PickState *state) {
     state->next_attempt = state->rate_limit_until;
 }
 
+static void control_step_succeeded(int target, ULONGLONG sent_at, ULONGLONG now) {
+    ControlState *control = &runtime.control;
+    ULONGLONG rtt = now >= sent_at ? now - sent_at : 0;
+    int index = control_index(target);
+    if (index >= 0 && control->release_known[index]) {
+        ULONGLONG elapsed = now >= control->released_at[index] ? now - control->released_at[index] : 0;
+        log_line(elapsed < 3000 ? "INFO" : "WARN", "Control champion #%d reacquired after %llu ms on bench%s.",
+            target, elapsed, elapsed < 3000 ? "" : "; the three-second window was exceeded");
+    }
+    if (rtt > control->max_rtt_ms) control->max_rtt_ms = rtt;
+    /* The successful request's send time is an earlier bound on when the old
+     * champion was dropped. Response time + period would add an entire RTT. */
+    control_observe_current(target, sent_at, now);
+    control->target_id = 0;
+    control->next_step_at = 0;
+    if (control->finishing) {
+        control->held = 1;
+        log_line("INFO", "Control final champion #%d is held; further swaps are disabled.", control->final_id);
+    }
+    publish_control();
+}
+
+static void control_update(PickState *state, const Config *config, ULONGLONG now) {
+    ControlState *control = &runtime.control;
+    const Selection *selection = &state->selection;
+    if (!control->active || control->held || !selection->active) return;
+    if (!control->finishing && (selection->game_starting ||
+        (selection->finalization && selection->deadline_known &&
+         (selection->phase_deadline <= now ||
+          selection->phase_deadline - now <= config->control_finish_before_ms)))) {
+        control->finishing = 1;
+        control->target_id = control->final_id;
+        control->next_step_at = now;
+        log_line("INFO", "Control is returning to final champion #%d before champion selection ends.", control->final_id);
+        publish_control();
+    }
+    if (control->finishing) {
+        int final_index = control_index(control->final_id);
+        if (control->current_id == control->final_id) {
+            control->held = 1;
+            control->target_id = 0;
+            control->next_step_at = 0;
+            publish_control();
+        } else {
+            control->target_id = control->final_id;
+            control->next_step_at = final_index >= 0 ? control->retry_after[final_index] : 0;
+        }
+    } else {
+        int index, known = -1, unknown = -1, unknown_count = 0;
+        int previous_target = control->target_id;
+        ULONGLONG previous_at = control->next_step_at;
+        ULONGLONG known_at = ULLONG_MAX, unknown_at = ULLONG_MAX;
+        for (index = 0; index < control->count; ++index) {
+            ULONGLONG due;
+            if (control->ids[index] == control->current_id) continue;
+            if (control->release_known[index] && now >= control->released_at[index] + 3000 &&
+                !control->missed_logged[index]) {
+                control->missed_logged[index] = 1;
+                log_line("WARN", "Control champion #%d was not confirmed reacquired before its three-second bench window.",
+                    control->ids[index]);
+            }
+            if (!selection_has_champion(selection, control->ids[index])) continue;
+            if (!control->release_known[index]) {
+                ++unknown_count;
+                if (unknown < 0 || control->retry_after[index] < control->retry_after[unknown]) unknown = index;
+                continue;
+            }
+            due = control_member_due(config, index);
+            if (due < control->retry_after[index]) due = control->retry_after[index];
+            if (due < known_at) { known = index; known_at = due; }
+        }
+        if (unknown >= 0) {
+            ULONGLONG reserve = control->max_rtt_ms * 2 + 20;
+            unknown_at = now;
+            if (known >= 0) {
+                if (known_at <= now || known_at - now <= reserve) unknown = -1;
+                else unknown_at = now + (known_at - now) / (ULONGLONG)(unknown_count + 1);
+            }
+            if (unknown >= 0) {
+                /* Do not move an already scheduled bootstrap further away on
+                 * each tick or when another member is added. */
+                if (previous_target == control->ids[unknown] && previous_at && previous_at < unknown_at)
+                    unknown_at = previous_at;
+                if (unknown_at < control->retry_after[unknown]) unknown_at = control->retry_after[unknown];
+            }
+        }
+        control->target_id = 0;
+        control->next_step_at = 0;
+        if (unknown >= 0 && (known < 0 || unknown_at < known_at)) {
+            control->target_id = control->ids[unknown];
+            control->next_step_at = unknown_at;
+        } else if (known >= 0) {
+            control->target_id = control->ids[known];
+            control->next_step_at = known_at;
+        }
+    }
+}
+
 static void sync_attempt_target(PickState *state, const Config *config) {
     int target = desired_target(state, config);
     if (target != state->attempted_target) {
@@ -716,17 +1095,77 @@ static void sync_attempt_target(PickState *state, const Config *config) {
 }
 
 static int apply_ui_command(PickState *state, const Config *config, const BenchUiCommand *command) {
+    if (command->type == BENCH_UI_CONTROL_STOP) {
+        clear_control();
+        set_auto_mode(0);
+        set_manual_target(0);
+        reset_attempts(state);
+        state->best_rank = champion_rank(config, state->selection.current);
+        log_line("INFO", "Control stopped; its champion list and final champion were cleared.");
+        return 1;
+    }
+    if (command->type == BENCH_UI_CONTROL_START) {
+        if (runtime.control.active || command->generation != runtime.generation ||
+            !state->selection.active || state->selection.current <= 0) return 0;
+        memset(&runtime.control, 0, sizeof(runtime.control));
+        runtime.control.active = 1;
+        runtime.control.final_id = state->selection.current;
+        runtime.control.current_id = state->selection.current;
+        runtime.control.confirmed_at = monotonic_ms();
+        runtime.control.ids[0] = state->selection.current;
+        runtime.control.count = 1;
+        set_auto_mode(0);
+        set_manual_target(0);
+        reset_attempts(state);
+        log_line("INFO", "Control started. Final champion #%d was captured from the current selection.", runtime.control.final_id);
+        publish_control();
+        control_update(state, config, monotonic_ms());
+        return 1;
+    }
+    if (command->type == BENCH_UI_CONTROL_ADD || command->type == BENCH_UI_CONTROL_SET_FINAL) {
+        ControlState *control = &runtime.control;
+        int select_final = command->type == BENCH_UI_CONTROL_SET_FINAL;
+        int index;
+        if (!control->active || command->generation != runtime.generation ||
+            !state->selection.active || !state->selection.bench_enabled || command->champion_id <= 0 ||
+            (command->champion_id != control->current_id &&
+             !selection_has_champion(&state->selection, command->champion_id))) return 0;
+        index = control_index(command->champion_id);
+        if (index >= 0 && (!select_final || control->final_id == command->champion_id)) return 0;
+        if (index < 0) {
+            if (control->count >= BENCH_UI_MAX_CHAMPIONS) {
+                log_line("WARN", "Control list is full; champion #%d was not added.", command->champion_id);
+                return 0;
+            }
+            control->ids[control->count++] = command->champion_id;
+            log_line("INFO", "Control added champion #%d (list size %d).", command->champion_id, control->count);
+        }
+        if (select_final) {
+            control->final_id = command->champion_id;
+            control->held = 0;
+            if (control->finishing) {
+                control->target_id = 0;
+                control->next_step_at = 0;
+                reset_attempts(state);
+            }
+            log_line("INFO", "Control final champion changed to #%d.", control->final_id);
+        }
+        control_update(state, config, monotonic_ms());
+        sync_attempt_target(state, config);
+        publish_control();
+        return 1;
+    }
     if (command->type == BENCH_UI_TOGGLE_AUTO) {
-        runtime.auto_mode = !runtime.auto_mode;
+        if (runtime.control.active) return 0;
+        set_auto_mode(!runtime.auto_mode);
         set_manual_target(0);
         state->best_rank = champion_rank(config, state->selection.current);
         reset_attempts(state);
         sync_attempt_target(state, config);
-        if (runtime.ui_started) bench_ui_set_mode(runtime.auto_mode);
         log_line("INFO", "Auto mode %s.", runtime.auto_mode ? "ON" : "OFF");
         return 1;
     }
-    if (command->type != BENCH_UI_MANUAL_CLICK || runtime.auto_mode ||
+    if (command->type != BENCH_UI_MANUAL_CLICK || runtime.control.active || runtime.auto_mode ||
         command->generation != runtime.generation || !state->selection.active ||
         !state->selection.bench_enabled || command->champion_id <= 0 ||
         (command->champion_id != state->selection.current &&
@@ -740,19 +1179,25 @@ static int apply_ui_command(PickState *state, const Config *config, const BenchU
     return 1;
 }
 
-static int drain_ui_commands(PickState *state, const Config *config) {
+static int refresh_selection(Rest *rest, PickState *state, const Config *config);
+
+static int drain_ui_commands(PickState *state, const Config *config, Rest *rest) {
     BenchUiCommand command;
     int changed = 0;
     if (!runtime.ui_started) return 0;
-    while (bench_ui_pop_command(&command))
+    while (bench_ui_pop_command(&command)) {
+        if (rest && command.type == BENCH_UI_CONTROL_START && !runtime.control.active &&
+            command.generation == runtime.generation && state->selection.active &&
+            !refresh_selection(rest, state, config)) return -1;
         if (apply_ui_command(state, config, &command)) changed = 1;
+    }
     return changed;
 }
 
 static void update_selection(PickState *state, const Selection *selection, const Config *config) {
     int current_rank;
     if (!selection->active) {
-        if (state->selection.active || runtime.manual_target) {
+        if (state->selection.active || runtime.manual_target || runtime.control.active) {
             log_line("INFO", "Champion selection ended.");
             invalidate_session();
         }
@@ -775,6 +1220,7 @@ static void update_selection(PickState *state, const Selection *selection, const
         set_manual_target(0);
     }
     state->selection = *selection;
+    control_update(state, config, monotonic_ms());
     sync_attempt_target(state, config);
     publish_selection(selection);
 }
@@ -796,27 +1242,45 @@ static int refresh_selection(Rest *rest, PickState *state, const Config *config)
         log_line("WARN", "Unrecognized selection data; reconnecting.");
         return 0;
     }
+    if (selection.active && runtime.control.active) {
+        ULONGLONG now = monotonic_ms();
+        control_observe_current(selection.current, runtime.control.confirmed_at, now);
+    }
     update_selection(state, &selection, config);
     return 1;
+}
+
+static int process_ui_commands(Rest *rest, PickState *state, const Config *config) {
+    int changed = drain_ui_commands(state, config, rest);
+    return changed >= 0 && (!changed || refresh_selection(rest, state, config));
 }
 
 static void attempt_pick(Rest *rest, PickState *state, const Config *config) {
     wchar_t path[160];
     int status, target;
-    ULONGLONG now = GetTickCount64();
+    ULONGLONG now = monotonic_ms(), sent_at;
+    control_update(state, config, now);
     sync_attempt_target(state, config);
     target = state->attempted_target;
     if (!target || now < state->next_attempt || now < state->rate_limit_until || stopping()) return;
+    if (runtime.control.active) runtime.control.target_id = target;
     swprintf(path, sizeof(path) / sizeof(path[0]),
         L"/lol-champ-select/v1/session/bench/swap/%d", target);
     if (state->attempts < UINT_MAX) ++state->attempts;
+    sent_at = monotonic_ms();
     status = rest_request(rest, L"POST", path, NULL);
-    now = GetTickCount64();
-    if (status == 429) state->rate_limit_until = now + 2000;
+    now = monotonic_ms();
+    /* Integer milliseconds are floored; one extra millisecond guarantees at least two real seconds. */
+    if (status == 429) state->rate_limit_until = now + 2001;
     state->next_attempt = now + config->retry_ms;
     if (state->next_attempt < state->rate_limit_until) state->next_attempt = state->rate_limit_until;
     if (status >= 200 && status < 300) {
-        if (runtime.auto_mode) {
+        if (runtime.control.active) {
+            log_line("SUCCESS", "Control selected champion #%d (HTTP %d, attempt %u).", target, status, state->attempts);
+            state->selection.current = target;
+            control_step_succeeded(target, sent_at, now);
+            control_update(state, config, now);
+        } else if (runtime.auto_mode) {
             int rank = champion_rank(config, target);
             state->best_rank = rank;
             log_line("SUCCESS", "Selected champion #%d (priority %d/%d, HTTP %d, attempt %u).",
@@ -830,11 +1294,38 @@ static void attempt_pick(Rest *rest, PickState *state, const Config *config) {
         sync_attempt_target(state, config);
         publish_selection(&state->selection);
     } else {
+        if (runtime.control.active) {
+            int index = control_index(target);
+            if (index >= 0) runtime.control.retry_after[index] = now + config->retry_ms;
+        }
         if (state->attempts == 1 || state->last_status != status || state->attempts % 25 == 0)
             log_line("WARN", "Swap #%d rejected/failed (HTTP %d, attempt %u); retrying while the target is available.",
                 target, status, state->attempts);
         state->last_status = status;
     }
+}
+
+static ULONGLONG next_wake_at(const PickState *state, const Config *config,
+                              ULONGLONG now, ULONGLONG next_refresh) {
+    ULONGLONG due = next_refresh;
+    if (desired_target(state, config)) {
+        ULONGLONG attempt_at = state->next_attempt > now ? state->next_attempt : now;
+        if (attempt_at < state->rate_limit_until) attempt_at = state->rate_limit_until;
+        if (attempt_at < due) due = attempt_at;
+    }
+    if (runtime.control.active && !runtime.control.held) {
+        if (runtime.control.target_id && runtime.control.next_step_at > now) {
+            ULONGLONG attempt_at = runtime.control.next_step_at;
+            if (attempt_at < state->rate_limit_until) attempt_at = state->rate_limit_until;
+            if (attempt_at < due) due = attempt_at;
+        }
+        if (!runtime.control.finishing && state->selection.finalization && state->selection.deadline_known) {
+            ULONGLONG cutoff = state->selection.phase_deadline > config->control_finish_before_ms ?
+                state->selection.phase_deadline - config->control_finish_before_ms : 0;
+            if (cutoff > now && cutoff < due) due = cutoff;
+        }
+    }
+    return due;
 }
 
 static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
@@ -846,19 +1337,20 @@ static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
     message->length = 0;
     if (!socket_receive_more(socket)) return 0;
     if (!refresh_selection(rest, &state, config)) return 0;
-    if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
+    if (!process_ui_commands(rest, &state, config)) return 0;
     attempt_pick(rest, &state, config);
-    next_refresh = GetTickCount64() + 2000;
+    next_refresh = monotonic_ms() + 2000;
     while (!stopping()) {
-        ULONGLONG now = GetTickCount64(), due = next_refresh;
+        ULONGLONG now = monotonic_ms(), due;
         DWORD wait_result;
-        int needs_retry = desired_target(&state, config) && (state.attempts > 0 || state.next_attempt > 0);
-        if (needs_retry && state.next_attempt < due) due = state.next_attempt;
+        control_update(&state, config, now);
+        sync_attempt_target(&state, config);
+        due = next_wake_at(&state, config, now, next_refresh);
         wait_result = WaitForMultipleObjects(3, events, FALSE,
             bounded_wait(now >= due ? 0 : (DWORD)(due - now)));
         if (wait_result == WAIT_OBJECT_0 || stopping()) break;
         if (wait_result == WAIT_OBJECT_0 + 1) {
-            if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
+            if (!process_ui_commands(rest, &state, config)) return 0;
             attempt_pick(rest, &state, config);
         } else if (wait_result == WAIT_OBJECT_0 + 2) {
             int root = -1, kind;
@@ -882,14 +1374,19 @@ static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
                 } else if (kind < 0) log_line("WARN", "Ignored malformed WebSocket event (%zu bytes, parser error %d).",
                     message->length, document.parse_error);
                 message->length = 0;
-                if (drain_ui_commands(&state, config) && !refresh_selection(rest, &state, config)) return 0;
+                if (!process_ui_commands(rest, &state, config)) return 0;
                 attempt_pick(rest, &state, config);
             }
             if (!socket_receive_more(socket)) return 0;
         } else if (wait_result == WAIT_TIMEOUT) {
-            if (!refresh_selection(rest, &state, config)) return 0;
+            /* A swap deadline/retry must not pay for an unrelated heartbeat
+             * GET first. WebSocket events still update the snapshot promptly. */
+            if (monotonic_ms() >= next_refresh) {
+                if (!refresh_selection(rest, &state, config)) return 0;
+                next_refresh = monotonic_ms() + 2000;
+            }
+            if (!process_ui_commands(rest, &state, config)) return 0;
             attempt_pick(rest, &state, config);
-            next_refresh = GetTickCount64() + 2000;
         } else return 0;
     }
     return 1;
@@ -898,15 +1395,15 @@ static int monitor(Rest *rest, WebSocket *socket, const Config *config) {
 static void wait_for_client(const Config *config) {
     HANDLE events[2] = {stop_event, bench_ui_command_event()};
     PickState inactive;
-    ULONGLONG until = GetTickCount64() + config->reconnect_ms;
+    ULONGLONG until = monotonic_ms() + config->reconnect_ms;
     reset_pick_state(&inactive);
     while (!stopping()) {
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = monotonic_ms();
         DWORD result;
         if (now >= until) break;
         result = WaitForMultipleObjects(2, events, FALSE, bounded_wait((DWORD)(until - now)));
         if (result != WAIT_OBJECT_0 + 1) break;
-        drain_ui_commands(&inactive, config);
+        drain_ui_commands(&inactive, config, NULL);
     }
 }
 
@@ -1023,6 +1520,258 @@ static int self_test(void) {
         CHECK(!runtime.manual_target && !runtime.auto_mode);
         memset(&runtime, 0, sizeof(runtime));
     }
+    {
+        char timed[512];
+        ULONGLONG now = monotonic_ms();
+        snprintf(timed, sizeof(timed), "{\"localPlayerCellId\":0,\"myTeam\":[{\"cellId\":0,\"championId\":157}],\"benchEnabled\":true,\"benchChampions\":[],\"timer\":{\"phase\":\"FINALIZATION\",\"adjustedTimeLeftInPhase\":9000,\"internalNowInEpochMs\":%.0f}}", epoch_milliseconds() - 2000.0);
+        CHECK(json_parse(&document, timed) && parse_selection(&document, 0, &config, &selection) &&
+            selection.deadline_known && selection.phase_deadline >= now + 6000 && selection.phase_deadline <= now + 7100);
+        CHECK(json_parse(&document, modern) && parse_selection(&document, 0, &config, &selection) &&
+            selection.finalization && !selection.deadline_known);
+    }
+    {
+        PickState state;
+        BenchUiCommand command = {BENCH_UI_CONTROL_START, 0, 700};
+        ULONGLONG now;
+        int count;
+        config.control_champion_period_ms = 2950;
+        config.control_finish_before_ms = 1000;
+        memset(&runtime, 0, sizeof(runtime));
+        runtime.auto_mode = 1;
+        runtime.generation = 700;
+        reset_pick_state(&state);
+        state.selection.active = state.selection.bench_enabled = state.selection.allowed = 1;
+        state.selection.current = 157;
+        state.selection.bench_count = 4;
+        state.selection.bench_ids[0] = 235;
+        state.selection.bench_ids[1] = 8;
+        state.selection.bench_ids[2] = 99;
+        state.selection.bench_ids[3] = 157;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.active &&
+            runtime.control.final_id == 157 && runtime.control.count == 1 && runtime.control.ids[0] == 157 &&
+            !runtime.auto_mode && !desired_target(&state, &config));
+        state.selection.current = 235;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.final_id == 157);
+        state.selection.current = 157;
+        command.type = BENCH_UI_TOGGLE_AUTO;
+        CHECK(!apply_ui_command(&state, &config, &command) && !runtime.auto_mode);
+        command.type = BENCH_UI_MANUAL_CLICK;
+        command.champion_id = 235;
+        CHECK(!apply_ui_command(&state, &config, &command) && !runtime.manual_target);
+        command.type = BENCH_UI_CONTROL_ADD;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.count == 2 &&
+            runtime.control.target_id == 235 && desired_target(&state, &config) == 235);
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.count == 2);
+        runtime.control.target_id = 235;
+        state.attempts = 3;
+        command.champion_id = 8;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.count == 3 &&
+            runtime.control.ids[2] == 8 && runtime.control.target_id == 235 && desired_target(&state, &config) == 235);
+        state.selection.current = 235;
+        now = monotonic_ms();
+        control_step_succeeded(235, now, now);
+        control_update(&state, &config, now);
+        CHECK(runtime.control.current_id == 235 && runtime.control.release_known[0] &&
+            runtime.control.released_at[0] == now && runtime.control.target_id == 8 &&
+            runtime.control.next_step_at > now && runtime.control.next_step_at < now + 2950);
+        {
+            ULONGLONG original_due = control_member_due(&config, 0);
+            Selection stale = state.selection;
+            command.champion_id = 99;
+            CHECK(apply_ui_command(&state, &config, &command) &&
+                runtime.control.released_at[0] == now && control_member_due(&config, 0) == original_due);
+            stale.current = 157;
+            update_selection(&state, &stale, &config);
+            CHECK(runtime.control.current_id == 235 && runtime.control.release_known[0] &&
+                runtime.control.released_at[0] == now);
+        }
+        state.selection.current = 235;
+        runtime.control.released_at[0] = now - 2950;
+        runtime.control.retry_after[0] = now + 100;
+        runtime.control.release_known[2] = 1;
+        runtime.control.released_at[2] = now - 2950 + 20;
+        control_update(&state, &config, now);
+        CHECK(runtime.control.target_id == 8 && runtime.control.next_step_at < runtime.control.retry_after[0]);
+        runtime.control.released_at[2] = now - 2951;
+        state.selection.bench_count = 1;
+        state.selection.bench_ids[0] = 8;
+        control_update(&state, &config, monotonic_ms());
+        CHECK(runtime.control.count == 4 && runtime.control.ids[1] == 235 && desired_target(&state, &config) == 8);
+        state.rate_limit_until = 12345;
+        command.type = BENCH_UI_CONTROL_STOP;
+        CHECK(apply_ui_command(&state, &config, &command) && !runtime.control.active &&
+            !runtime.control.count && !runtime.control.final_id && !runtime.control.target_id &&
+            !runtime.manual_target && !runtime.auto_mode && !state.attempted_target && state.rate_limit_until == 12345);
+        state.selection.current = 8;
+        state.selection.bench_count = 4;
+        state.selection.bench_ids[0] = 235;
+        state.selection.bench_ids[1] = 8;
+        state.selection.bench_ids[2] = 99;
+        state.selection.bench_ids[3] = 157;
+        command.type = BENCH_UI_CONTROL_START;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 8);
+        command.type = BENCH_UI_CONTROL_ADD;
+        command.champion_id = 235;
+        CHECK(apply_ui_command(&state, &config, &command));
+        command.generation = 699;
+        command.champion_id = 99;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.count == 2);
+        command.generation = 700;
+        state.selection.finalization = 1;
+        state.selection.deadline_known = 0;
+        now = monotonic_ms();
+        control_update(&state, &config, now);
+        CHECK(!runtime.control.finishing && desired_target(&state, &config) == 235);
+        state.selection.deadline_known = 1;
+        state.selection.phase_deadline = now + 1001;
+        control_update(&state, &config, now);
+        CHECK(!runtime.control.finishing);
+        control_update(&state, &config, now + 1);
+        CHECK(runtime.control.active && runtime.control.finishing && runtime.control.held &&
+            !desired_target(&state, &config));
+        count = runtime.control.count;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.count == count + 1 &&
+            runtime.control.final_id == 8 && runtime.control.held && !desired_target(&state, &config));
+        command.type = BENCH_UI_CONTROL_STOP;
+        CHECK(apply_ui_command(&state, &config, &command));
+        state.selection.current = 157;
+        state.selection.deadline_known = 0;
+        command.type = BENCH_UI_CONTROL_START;
+        CHECK(apply_ui_command(&state, &config, &command));
+        command.type = BENCH_UI_CONTROL_ADD;
+        command.champion_id = 235;
+        CHECK(apply_ui_command(&state, &config, &command));
+        state.selection.current = 235;
+        control_observe_current(235, monotonic_ms(), monotonic_ms());
+        state.selection.bench_count = 2;
+        state.selection.bench_ids[0] = 8;
+        state.selection.bench_ids[1] = 99;
+        state.selection.deadline_known = 1;
+        state.selection.phase_deadline = monotonic_ms() + 1000;
+        control_update(&state, &config, monotonic_ms());
+        CHECK(runtime.control.finishing && !runtime.control.held && !desired_target(&state, &config));
+        state.selection.bench_ids[state.selection.bench_count++] = 157;
+        CHECK(desired_target(&state, &config) == 157);
+        state.selection.current = 157;
+        control_observe_current(157, monotonic_ms(), monotonic_ms());
+        control_update(&state, &config, monotonic_ms());
+        CHECK(runtime.control.active && runtime.control.held && !desired_target(&state, &config));
+        invalidate_session();
+        CHECK(!runtime.control.active && !runtime.control.count && !runtime.control.final_id && !runtime.auto_mode);
+        command.generation = runtime.generation;
+        command.type = BENCH_UI_CONTROL_START;
+        state.selection.deadline_known = 0;
+        CHECK(apply_ui_command(&state, &config, &command));
+        state.selection.current = 235;
+        control_observe_current(235, monotonic_ms(), monotonic_ms());
+        state.selection.game_starting = 1;
+        control_update(&state, &config, monotonic_ms());
+        CHECK(runtime.control.finishing && !runtime.control.held && desired_target(&state, &config) == 157);
+        invalidate_session();
+        memset(&runtime, 0, sizeof(runtime));
+    }
+    {
+        PickState state;
+        BenchUiCommand command = {BENCH_UI_CONTROL_SET_FINAL, 235, 900};
+        ULONGLONG now = monotonic_ms(), original_due;
+        int index;
+        reset_pick_state(&state);
+        memset(&runtime, 0, sizeof(runtime));
+        runtime.generation = 900;
+        state.selection.active = state.selection.bench_enabled = 1;
+        state.selection.current = 157;
+        state.selection.bench_count = 2;
+        state.selection.bench_ids[0] = 235;
+        state.selection.bench_ids[1] = 8;
+        CHECK(!apply_ui_command(&state, &config, &command));
+        command.type = BENCH_UI_CONTROL_START;
+        CHECK(apply_ui_command(&state, &config, &command));
+        command.type = BENCH_UI_CONTROL_SET_FINAL;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235 &&
+            runtime.control.count == 2 && runtime.control.current_id == 157 && !runtime.control.finishing);
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.count == 2);
+        command.type = BENCH_UI_CONTROL_ADD;
+        command.champion_id = 8;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235 && runtime.control.count == 3);
+        command.type = BENCH_UI_CONTROL_SET_FINAL;
+        command.generation = 899;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235);
+        command.generation = 900;
+        command.champion_id = 999;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235);
+        control_step_succeeded(235, now, now);
+        control_update(&state, &config, now);
+        original_due = control_member_due(&config, 0);
+        command.champion_id = 8;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 8 &&
+            runtime.control.count == 3 && control_member_due(&config, 0) == original_due);
+        /* Ownership from an acknowledged swap takes precedence over old WS data. */
+        state.selection.current = 999;
+        state.selection.bench_count = 1;
+        state.selection.bench_ids[0] = 8;
+        command.champion_id = 235;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235);
+        command.champion_id = 999;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235);
+        runtime.control.finishing = runtime.control.held = 1;
+        runtime.control.target_id = 0;
+        state.rate_limit_until = now + 2000;
+        command.champion_id = 8;
+        CHECK(apply_ui_command(&state, &config, &command) && !runtime.control.held &&
+            runtime.control.finishing && runtime.control.final_id == 8 && desired_target(&state, &config) == 8 &&
+            state.next_attempt == state.rate_limit_until && control_member_due(&config, 0) == original_due);
+        control_step_succeeded(8, now, now);
+        CHECK(runtime.control.held && runtime.control.current_id == 8 && !desired_target(&state, &config));
+        command.champion_id = 235;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.held && runtime.control.final_id == 8);
+        state.selection.bench_ids[0] = 235;
+        CHECK(apply_ui_command(&state, &config, &command) && !runtime.control.held && desired_target(&state, &config) == 235);
+        command.champion_id = 8;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.held && !desired_target(&state, &config));
+        command.type = BENCH_UI_CONTROL_STOP;
+        CHECK(apply_ui_command(&state, &config, &command));
+        command.type = BENCH_UI_CONTROL_SET_FINAL;
+        CHECK(!apply_ui_command(&state, &config, &command));
+        state.selection.current = 157;
+        state.selection.bench_count = 2;
+        state.selection.bench_ids[0] = 235;
+        state.selection.bench_ids[1] = 8;
+        command.type = BENCH_UI_CONTROL_START;
+        CHECK(apply_ui_command(&state, &config, &command));
+        for (index = 1; index < BENCH_UI_MAX_CHAMPIONS; ++index) runtime.control.ids[index] = 1000 + index;
+        runtime.control.ids[1] = 235;
+        runtime.control.count = BENCH_UI_MAX_CHAMPIONS;
+        command.type = BENCH_UI_CONTROL_SET_FINAL;
+        command.champion_id = 235;
+        CHECK(apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235 &&
+            runtime.control.count == BENCH_UI_MAX_CHAMPIONS);
+        command.champion_id = 8;
+        CHECK(!apply_ui_command(&state, &config, &command) && runtime.control.final_id == 235 &&
+            runtime.control.count == BENCH_UI_MAX_CHAMPIONS);
+        invalidate_session();
+        memset(&runtime, 0, sizeof(runtime));
+    }
+    {
+        PickState state;
+        ULONGLONG now = monotonic_ms();
+        reset_pick_state(&state);
+        memset(&runtime, 0, sizeof(runtime));
+        runtime.control.active = 1;
+        runtime.control.current_id = 157;
+        runtime.control.target_id = 235;
+        runtime.control.next_step_at = now + 300;
+        state.selection.active = state.selection.bench_enabled = 1;
+        state.selection.bench_count = 1;
+        state.selection.bench_ids[0] = 235;
+        CHECK(next_wake_at(&state, &config, now, now + 2000) == now + 300);
+        runtime.control.finishing = 1;
+        CHECK(next_wake_at(&state, &config, now, now + 2000) == now + 300);
+        state.rate_limit_until = now + 1000;
+        CHECK(next_wake_at(&state, &config, now, now + 2000) == now + 1000);
+        runtime.control.held = 1;
+        CHECK(next_wake_at(&state, &config, now, now + 2000) == now + 2000);
+        memset(&runtime, 0, sizeof(runtime));
+    }
     CHECK(bench_ui_self_test() == 0);
     printf("Self-test: %d/%d passed.\n", tests - failed, tests);
     return failed ? 1 : 0;
@@ -1065,6 +1814,7 @@ int wmain(int argc, wchar_t **argv) {
     if (!stop_event) { fclose(log_stream); return 1; }
     SetConsoleCtrlHandler(on_console, TRUE);
     runtime.auto_mode = config.auto_mode;
+    wcscpy(runtime.config_path, config_path);
     runtime.generation = 1;
     if (!bench_ui_start(stop_event, runtime.auto_mode, headless)) {
         log_line("ERROR", "Could not initialize the bench interface.");
@@ -1075,7 +1825,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     runtime.ui_started = 1;
     publish_selection(NULL);
-    if (seconds) deadline = GetTickCount64() + (ULONGLONG)seconds * 1000;
+    if (seconds) deadline = monotonic_ms() + (ULONGLONG)seconds * 1000;
     priorities[0] = '\0';
     for (index = 0; index < config.champion_count; ++index)
         priority_length += (size_t)snprintf(priorities + priority_length, sizeof(priorities) - priority_length,
